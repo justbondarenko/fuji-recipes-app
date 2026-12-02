@@ -1,6 +1,8 @@
 package dev.bondarenko.fujirecipes.camera.raw
 
 import dev.bondarenko.fujirecipes.camera.CameraModels
+import dev.bondarenko.fujirecipes.data.fields.NumberField
+import dev.bondarenko.fujirecipes.data.fields.RecipeFields
 import dev.bondarenko.fujirecipes.data.model.Recipe
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -22,7 +24,7 @@ data class RawProfilePatch(
 class UnsupportedRawProfile(message: String) : Exception(message)
 
 /**
- * Patches only native 625-byte layouts selected by an exact camera/profile adapter.
+ * Patches native profiles through a model-specific adapter.
  * Sharing a processor generation is never sufficient: X-T50 is additionally pinned to the
  * processor identifier captured from the physical body used for its fixture.
  */
@@ -33,6 +35,7 @@ fun patchRawDevelopmentProfile(
 ): RawProfilePatch {
     return when (CameraModels.normaliseModel(cameraModel)) {
         "X100VI" -> patchNative625(base, settings)
+        "XT5" -> patchXT5(base, settings)
         "XT50" -> {
             val identifier = nativeProfileIdentifier(base)
             if (base.size != 625 || parameterCount(base) != 29 || identifier != "FF189504") {
@@ -58,6 +61,24 @@ fun patchRawDevelopmentProfile(
     recipe: Recipe,
 ): RawProfilePatch = patchRawDevelopmentProfile(cameraModel, base, recipe.settings)
 
+private fun patchXT5(base: ByteArray, settings: JsonObject): RawProfilePatch {
+    val identifier = nativeProfileIdentifier(base)
+    if (base.size != 625 || parameterCount(base) != 29 || identifier != "FF179502" ||
+        (base[2].toInt() !in 8..9) || base[19] != 0.toByte() || base[20] != 0.toByte()
+    ) {
+        throw UnsupportedRawProfile(
+            "X-T5 returned an unrecognised RAW profile " +
+                "(${base.size} bytes, identifier ${identifier ?: "missing"}).",
+        )
+    }
+
+    // X RAW Studio writes a NUL-inclusive identifier and one extra zero word.
+    val bytes = base.copyOf(629)
+    bytes[2] = 9
+    val patch = patchProfile(bytes, 0x1fd, RawSettings(settings), XT5_FIELDS)
+    return patch.copy(preservedFields = patch.preservedFields + "colorTemperature")
+}
+
 private fun patchNative625(base: ByteArray, settings: JsonObject): RawProfilePatch {
     if (base.size != 625) {
         throw UnsupportedRawProfile(
@@ -69,14 +90,21 @@ private fun patchNative625(base: ByteArray, settings: JsonObject): RawProfilePat
     val start = base.size - count * 4
     if (start < 2) throw UnsupportedRawProfile("The RAW profile parameter table is malformed.")
 
-    val patched = base.copyOf()
-    val view = ByteBuffer.wrap(patched).order(ByteOrder.LITTLE_ENDIAN)
+    return patchProfile(base.copyOf(), start, RawSettings(settings), NATIVE_625_FIELDS)
+}
+
+private fun patchProfile(
+    bytes: ByteArray,
+    start: Int,
+    settings: RawSettings,
+    fields: List<NativeProfileField>,
+): RawProfilePatch {
+    val view = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     val applied = mutableListOf<String>()
     val preserved = mutableListOf<String>()
 
-    val values = RawSettings(settings)
-    NATIVE_625_FIELDS.forEach { field ->
-        val value = field.encode(values)
+    fields.forEach { field ->
+        val value = field.encode(settings)
         if (value == null) {
             preserved += field.ids
         } else {
@@ -86,7 +114,7 @@ private fun patchNative625(base: ByteArray, settings: JsonObject): RawProfilePat
     }
 
     preserved += RAW_UNRENDERED_FIELD_IDS
-    return RawProfilePatch(patched, applied.distinct(), preserved.distinct())
+    return RawProfilePatch(bytes, applied.distinct(), preserved.distinct())
 }
 
 /**
@@ -100,6 +128,13 @@ private class RawSettings(private val settings: JsonObject) {
     fun string(key: String): String? = (settings[key] as? JsonPrimitive)?.content
 
     fun number(key: String): Double? = settings[key]?.jsonPrimitive?.doubleOrNull
+
+    fun boundedNumber(key: String): Double? {
+        val field = RecipeFields.byId(key) as NumberField
+        val value = settings[key]?.let { (it as? JsonPrimitive)?.doubleOrNull ?: return null }
+            ?: (field.defaultValue as Number).toDouble()
+        return value.takeIf { it in field.min..field.max && (!field.integral || it % 1 == 0.0) }
+    }
 
     /** A setting scaled by ten, which is how the profile carries the ±N tone controls. */
     fun tenths(key: String): Int = ((number(key) ?: 0.0) * 10).roundToInt()
@@ -232,7 +267,7 @@ private val MONOCHROME_FILM_SIMULATIONS = setOf(
     "acros", "acros-ye", "acros-r", "acros-g",
 )
 
-private val RAW_DYNAMIC_RANGE_CODES = mapOf("dr100" to 100, "dr200" to 200, "dr400" to 400)
+internal val RAW_DYNAMIC_RANGE_CODES = mapOf("dr100" to 100, "dr200" to 200, "dr400" to 400)
 
 private val RAW_GRAIN_CODES = mapOf(
     ("off" to "small") to 1,
@@ -269,3 +304,54 @@ private val RAW_NOISE_REDUCTION_CODES = mapOf(
     3 to 0x6000,
     4 to 0x5000,
 )
+
+
+internal val XT5_FILM_SIMULATION_CODES = RAW_FILM_SIMULATION_CODES.filterKeys {
+    it in setOf("provia", "velvia", "nostalgic-negative", "astia", "classic-chrome", "reala-ace", "acros")
+}
+internal val XT5_WHITE_BALANCE_CODES = RAW_WHITE_BALANCE_CODES.filterKeys {
+    it in setOf("fluorescent-1", "daylight")
+}
+internal val XT5_GRAIN_CODES = RAW_GRAIN_CODES - ("weak" to "small")
+internal val XT5_EFFECT_CODES = RAW_EFFECT_CODES - "weak"
+internal val XT5_NOISE_REDUCTION_CODES = RAW_NOISE_REDUCTION_CODES.filterKeys { it == -4 || it == 0 }
+
+private val XT5_FIELDS = listOf(
+    // X-T5 Push/Pull changes at 0x211. Preserve the word at 0x20d.
+    NativeProfileField(listOf("exposureCompensation"), 5) {
+        it.boundedNumber("exposureCompensation")?.let { ev ->
+            ((ev * 3).roundToInt() * (1000.0 / 3)).roundToInt()
+        }
+    },
+    NativeProfileField(listOf("dynamicRange"), 6) { RAW_DYNAMIC_RANGE_CODES[it.string("dynamicRange")] },
+    NativeProfileField(listOf("filmSimulation"), 8) { XT5_FILM_SIMULATION_CODES[it.filmSimulation] },
+    NativeProfileField(listOf("grainEffect", "grainSize"), 9) {
+        XT5_GRAIN_CODES[(it.string("grainEffect") ?: "off") to (it.string("grainSize") ?: "small")]
+    },
+    NativeProfileField(listOf("colorChromeEffect"), 10) {
+        XT5_EFFECT_CODES[it.string("colorChromeEffect") ?: "off"]
+    },
+    // X RAW Studio changes 1 (as shot) to 2 when setting an explicit WB mode.
+    NativeProfileField(listOf("whiteBalance"), 11) {
+        if (it.whiteBalance in XT5_WHITE_BALANCE_CODES) 2 else null
+    },
+    NativeProfileField(listOf("whiteBalance"), 12) { XT5_WHITE_BALANCE_CODES[it.whiteBalance] },
+    NativeProfileField(listOf("wbShiftRed"), 13) {
+        if (it.whiteBalance in XT5_WHITE_BALANCE_CODES) it.boundedNumber("wbShiftRed")?.toInt() else null
+    },
+    NativeProfileField(listOf("wbShiftBlue"), 14) {
+        if (it.whiteBalance in XT5_WHITE_BALANCE_CODES) it.boundedNumber("wbShiftBlue")?.toInt() else null
+    },
+    NativeProfileField(listOf("highIsoNR"), 20) {
+        it.boundedNumber("highIsoNR")?.toInt()?.let(XT5_NOISE_REDUCTION_CODES::get)
+    },
+    NativeProfileField(listOf("colorChromeFxBlue"), 25) {
+        XT5_EFFECT_CODES[it.string("colorChromeFxBlue") ?: "off"]
+    },
+) + NATIVE_625_FIELDS.filter { it.index in setOf(16, 17, 18, 19, 27) }.map { field ->
+    NativeProfileField(field.ids, field.index) {
+        if (it.boundedNumber(field.ids.single()) == null) null else field.encode(it)
+    }
+}
+
+internal val XT5_FIELD_IDS = XT5_FIELDS.flatMap { it.ids }.toSet()
